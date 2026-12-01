@@ -75,19 +75,34 @@ How kernel CVEs are narrowed down to the ones that matter:
 
 ## Verified boot (session 4)
 
-```
-trusted firmware                              disk (untrusted)
-┌─────────────────────────────────┐          ┌──────────────────────────────┐
-│ u-boot.bin                      │  loads   │ /boot/fitImage               │
-│ + control DT with the public    │ ───────► │  kernel + device tree        │
-│   key (required = "conf")       │ verifies │  SHA-256 hashes              │
-│ built-in boot order and         │          │  signed configuration        │
-│ bootargs; no console            │          │  (RSA-4096)                  │
-└─────────────────────────────────┘          └──────────────────────────────┘
+```mermaid
+flowchart TD
+    subgraph FW["Trusted firmware (passed to QEMU)"]
+        UB["u-boot.bin<br/>built-in environment"]
+        DT["control DT<br/>RSA-4096 public key"]
+    end
+    subgraph DISK["Disk (untrusted)"]
+        ST["bootstate.txt<br/>BOOT_ORDER, BOOT_x_LEFT"]
+        FIT["signed FIT of the slot<br/>kernel + DT with dm-verity root hash"]
+        ROOT["read-only ext4 + hash tree"]
+    end
+    ST -->|"only 3 variables imported"| PICK
+    UB --> PICK["Pick first slot in BOOT_ORDER with attempts left"]
+    PICK -->|"none left"| OFF["Power off"]
+    PICK --> DEC["Decrement its attempts and save state"]
+    DEC --> VER{"FIT signature and hashes OK?"}
+    FIT -->|"read raw"| VER
+    DT --> VER
+    VER -->|"no"| BAD["Set its attempts to 0 and reset"]
+    VER -->|"yes"| KERN["Kernel: dm-verity root on /dev/dm-0"]
+    ROOT --> KERN
+    KERN -->|"Corrupted block: reboot"| PICK
+    BAD --> PICK
+    KERN --> GOOD["S98: rauc status mark-good<br/>restores attempts"]
 ```
 
 - The FIT **configuration** is signed (not each image separately): this prevents mixing signed pieces from different versions.
-- U-Boot only accepts signed FITs: no legacy format, no `booti`/`bootz`, no `bootflow` (it never runs a `boot.scr` from disk), environment in memory only, `bootdelay=-2`, and it **powers off** if verification fails (no console left).
+- U-Boot only accepts signed FITs: no legacy format, no `booti`/`bootz`, no `bootflow` (it never runs a `boot.scr` from disk), environment in memory only, `bootdelay=-2`, and no console: a FIT that fails verification marks its slot bad and resets, and with no valid slot left it **powers off**.
 - KASLR enabled: U-Boot injects a fresh `kaslr-seed` from `virtio-rng` on every boot.
 - `make test` checks that these are rejected: 1 altered kernel byte · FIT signed with another key of the same name · unsigned FIT · bare kernel.
 
@@ -99,11 +114,16 @@ trusted firmware                              disk (untrusted)
 
 ## A/B updates (session 5)
 
-```
- disk:  p1 system A │ p2 system B │ p3 bootstate (FAT) │ p4 data (ext4)
-                                        BOOT_ORDER=A B
- U-Boot (built-in env) ──imports──►     BOOT_A_LEFT=3     ◄── RAUC (custom backend)
-                                        BOOT_B_LEFT=3
+```mermaid
+flowchart TD
+    IN["/data/updates/incoming/*.raucb"] --> AG["cra-updater"]
+    AG --> SIG{"RAUC: CA signature, Code Signing,<br/>verity format, compatible?"}
+    SIG -->|"no"| REJ["Rejected"]
+    SIG -->|"yes"| RB{"pre-install handler:<br/>version >= running one?"}
+    RB -->|"no"| REJ
+    RB -->|"yes"| WR["Write the raw image to the inactive slot"]
+    WR --> PRIM["bootloader-custom backend:<br/>set-primary in bootstate.txt"]
+    PRIM --> REB["Reboot"]
 ```
 
 - **RAUC** with bundles in **verity** format (`plain` is rejected): CMS signature with a **custom CA** (the signing certificate must be *Code Signing*), and every block verified with dm-verity during installation.

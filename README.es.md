@@ -73,19 +73,34 @@ Cómo se reducen las CVE del kernel a las que importan:
 
 ## Arranque verificado (sesión 4)
 
-```
-firmware de confianza                         disco (no confiable)
-┌─────────────────────────────────┐          ┌──────────────────────────────┐
-│ u-boot.bin                      │  carga   │ /boot/fitImage               │
-│ + DT de control con la clave    │ ───────► │  kernel + device tree        │
-│   pública (required = "conf")   │ verifica │  hashes SHA-256              │
-│ orden de arranque y bootargs    │          │  configuración firmada       │
-│ compilados; sin consola         │          │  (RSA-4096)                  │
-└─────────────────────────────────┘          └──────────────────────────────┘
+```mermaid
+flowchart TD
+    subgraph FW["Firmware de confianza (se pasa a QEMU)"]
+        UB["u-boot.bin<br/>entorno compilado"]
+        DT["DT de control<br/>clave pública RSA-4096"]
+    end
+    subgraph DISK["Disco (no confiable)"]
+        ST["bootstate.txt<br/>BOOT_ORDER, BOOT_x_LEFT"]
+        FIT["FIT firmado del slot<br/>kernel + DT con root hash de dm-verity"]
+        ROOT["ext4 de solo lectura + árbol de hashes"]
+    end
+    ST -->|"solo importa 3 variables"| PICK
+    UB --> PICK["Elige el primer slot de BOOT_ORDER con intentos"]
+    PICK -->|"ninguno"| OFF["Apagado"]
+    PICK --> DEC["Descuenta un intento y guarda el estado"]
+    DEC --> VER{"¿Firma y hashes del FIT correctos?"}
+    FIT -->|"lectura en bruto"| VER
+    DT --> VER
+    VER -->|"no"| BAD["Pone sus intentos a 0 y reinicia"]
+    VER -->|"sí"| KERN["Kernel: raíz dm-verity en /dev/dm-0"]
+    ROOT --> KERN
+    KERN -->|"Bloque alterado: reinicio"| PICK
+    BAD --> PICK
+    KERN --> GOOD["S98: rauc status mark-good<br/>repone los intentos"]
 ```
 
 - La **configuración** del FIT está firmada (no cada imagen suelta): impide combinar piezas firmadas de versiones distintas.
-- U-Boot solo admite FIT firmados: sin formato legacy, sin `booti`/`bootz`, sin `bootflow` (no ejecuta `boot.scr` del disco), entorno solo en memoria, `bootdelay=-2` y **se apaga** si la verificación falla (no queda consola).
+- U-Boot solo admite FIT firmados: sin formato legacy, sin `booti`/`bootz`, sin `bootflow` (no ejecuta `boot.scr` del disco), entorno solo en memoria, `bootdelay=-2` y sin consola: un FIT que no verifica marca su slot como malo y reinicia, y si no queda ningún slot válido **se apaga**.
 - KASLR activo: U-Boot inyecta una `kaslr-seed` nueva en cada arranque desde `virtio-rng`.
 - `make test` comprueba que se rechazan: 1 byte del kernel alterado · FIT firmado con otra clave del mismo nombre · FIT sin firma · kernel suelto.
 
@@ -97,11 +112,16 @@ firmware de confianza                         disco (no confiable)
 
 ## Actualizaciones A/B (sesión 5)
 
-```
- disco:  p1 sistema A │ p2 sistema B │ p3 bootstate (FAT) │ p4 datos (ext4)
-                                         BOOT_ORDER=A B
- U-Boot (entorno compilado) ──importa──► BOOT_A_LEFT=3     ◄── RAUC (backend propio)
-                                         BOOT_B_LEFT=3
+```mermaid
+flowchart TD
+    IN["/data/updates/incoming/*.raucb"] --> AG["cra-updater"]
+    AG --> SIG{"RAUC: ¿firma de la CA, Code Signing,<br/>formato verity, compatible?"}
+    SIG -->|"no"| REJ["Rechazado"]
+    SIG -->|"sí"| RB{"Handler pre-install:<br/>¿versión >= la actual?"}
+    RB -->|"no"| REJ
+    RB -->|"sí"| WR["Escribe la imagen en bruto en el slot inactivo"]
+    WR --> PRIM["Backend bootloader-custom:<br/>set-primary en bootstate.txt"]
+    PRIM --> REB["Reinicio"]
 ```
 
 - **RAUC** con paquetes en formato **verity** (se rechaza `plain`): firma CMS con una **CA propia** (el certificado de firma debe ser *Code Signing*) y cada bloque verificado con dm-verity al instalar.
